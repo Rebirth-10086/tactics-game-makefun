@@ -8,7 +8,7 @@
 
 import {
   VIEW_W, VIEW_H, COLS, ROWS, TILE, BOARD_X, BOARD_Y, PANEL_X,
-  HERO_KINDS, FOE_KINDS, MAPS, LIGHTHOUSE_HP, DIRS,
+  HERO_KINDS, FOE_KINDS, MAPS, LIGHTHOUSE_HP, DIRS, BOONS,
 } from './config.js';
 import {
   key, inBoard, manhattan, terrainAt, unitAt, isLighthouseTile, kindOf,
@@ -25,6 +25,7 @@ let screen = 'title'; // 'title' | 'play'
 let G = null;
 let buttons = [];
 let hover = null; // {x, y} board tile under the mouse
+let mousePos = { x: -1, y: -1 };
 let cursor = { x: 2, y: 3 }; // keyboard cursor tile
 let particles = [];
 let floaters = [];
@@ -44,16 +45,27 @@ const tileCenter = (x, y) => [BOARD_X + x * TILE + TILE / 2, BOARD_Y + y * TILE 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let nextId = 1;
 
-function makeUnit(side, kind, x, y, hpOverride = null) {
+function makeUnit(side, kind, x, y, hpOverride = null, maxHpOverride = null) {
   const def = side === 'hero' ? HERO_KINDS[kind] : FOE_KINDS[kind];
   const [px, py] = tileCenter(x, y);
+  const maxHp = maxHpOverride ?? def.hp;
   return {
     id: nextId++, side, kind, x, y,
-    hp: hpOverride ?? def.hp, maxHp: def.hp,
+    hp: hpOverride ?? maxHp, maxHp,
     moved: false, acted: false, cd: 0, stun: 0, intent: null,
     px, py, face: side === 'hero' ? 1 : -1, flash: 0, spawnT: 0, fell: false,
+    slide: null, // {fromPx, fromPy, t, dur, waypoints} while animating
   };
 }
+
+// Campaign boons, chosen 1-of-3 between islands. One object rides through
+// startMap calls so stacks persist; a fresh run starts empty.
+function freshBoons() {
+  return { push: 0, mend: 0, cd: 0, lamp: 0, bounty: 0, move: 0, dmg: 0, taken: [] };
+}
+function boons() { return G ? G.boons : freshBoons(); }
+function heroPush() { return 1 + boons().push; }
+function scoreFor(base) { return Math.round(base * (1 + 0.5 * boons().bounty)); }
 
 function findLighthouse(rows) {
   for (let y = 0; y < rows.length; y++) {
@@ -63,21 +75,25 @@ function findLighthouse(rows) {
   return { x: 0, y: 0 };
 }
 
-function startMap(mapIdx, { endless = false, carry = null, score = 0 } = {}) {
+function startMap(mapIdx, { endless = false, carry = null, score = 0, boonState = null } = {}) {
   const map = MAPS[mapIdx];
   runToken++;
   const lh = findLighthouse(map.rows);
+  const b = boonState || freshBoons();
+  const lampHp = LIGHTHOUSE_HP + b.lamp * 2;
   G = {
-    mapIdx, map, rows: map.rows, endless,
-    lighthouse: { isLighthouse: true, x: lh.x, y: lh.y, hp: LIGHTHOUSE_HP, maxHp: LIGHTHOUSE_HP, flash: 0 },
+    mapIdx, map, rows: map.rows, endless, boons: b, moveBonus: b.move,
+    lighthouse: { isLighthouse: true, x: lh.x, y: lh.y, hp: lampHp, maxHp: lampHp, flash: 0 },
     units: [], turn: 1, phase: 'player', score,
     selectedId: null, mode: 'move', inspectedId: null,
-    pendingSpawns: [], log: [], kills: 0, falls: 0,
+    pendingSpawns: [], log: [], kills: 0, falls: 0, scoreAtStart: score,
     preMove: null, result: null, stars: 0,
+    boonChoices: null, boonNext: null, inputLockUntil: 0,
   };
   for (const [kind, x, y] of map.heroes) {
-    const hp = carry && carry[kind] ? Math.min(HERO_KINDS[kind].hp, carry[kind] + 2) : null;
-    G.units.push(makeUnit('hero', kind, x, y, hp));
+    const maxHp = HERO_KINDS[kind].hp + b.mend;
+    const hp = carry && carry[kind] ? Math.min(maxHp, carry[kind] + 2) : null;
+    G.units.push(makeUnit('hero', kind, x, y, hp, maxHp));
   }
   for (const [kind, x, y] of map.foes) G.units.push(makeUnit('foe', kind, x, y));
   queueWave(1);
@@ -151,6 +167,45 @@ function burst(x, y, color, count = 14, speed = 130) {
   }
 }
 
+// ---- slide animation + input lock ------------------------------------------
+// The engine moves units instantly; we snapshot tile positions before an
+// action and slide every unit that changed tile from its old pixels to the
+// new tile centre (~190ms per tile, eased). Input locks for the longest
+// slide so fast clicking can't queue actions mid-shove.
+
+function snapshotPos() {
+  const snap = new Map();
+  for (const u of G.units) snap.set(u.id, { x: u.x, y: u.y, px: u.px, py: u.py });
+  return snap;
+}
+
+function animateFrom(snap, { perTile = 190 } = {}) {
+  let longest = 0;
+  for (const u of G.units) {
+    const before = snap.get(u.id);
+    if (!before || (before.x === u.x && before.y === u.y)) continue;
+    const dist = Math.abs(u.x - before.x) + Math.abs(u.y - before.y);
+    const dur = Math.min(420, perTile * Math.max(1, dist));
+    u.slide = { fromPx: before.px, fromPy: before.py, t: 0, dur, waypoints: null };
+    u.px = before.px;
+    u.py = before.py;
+    longest = Math.max(longest, dur);
+  }
+  if (longest > 0) G.inputLockUntil = Math.max(G.inputLockUntil, performance.now() + longest);
+  return longest;
+}
+
+function inputLocked() {
+  return G && performance.now() < G.inputLockUntil;
+}
+
+// Expanding impact ring (crashes, splashes, landings).
+let rings = [];
+function addRing(x, y, color, maxR = 40) {
+  const [px, py] = tileCenter(x, y);
+  rings.push({ px, py, color, maxR, t: 0 });
+}
+
 // Turn engine events into effects, score and log lines.
 function processEvents(events) {
   for (const ev of events) {
@@ -160,22 +215,27 @@ function processEvents(events) {
       if (u.isLighthouse) { shake = Math.max(shake, 7); logLine(`The lighthouse takes ${ev.amount}! (${Math.max(0, u.hp)} left)`); }
     } else if (ev.type === 'crash') {
       addFloater(u.x, u.y, 'CRASH -1', '#ffb35c', true);
-      burst(u.x, u.y, '#cfd8dc', 10, 110);
-      shake = Math.max(shake, 4);
+      burst(u.x, u.y, '#cfd8dc', 14, 130);
+      addRing(u.x, u.y, '#ffb35c', 42);
+      u.flash = 1;
+      shake = Math.max(shake, 6);
       sfx.crash();
       if (u.side === 'foe' && u.hp > 0) logLine(`${displayName(u)} is stunned by the crash.`);
     } else if (ev.type === 'fall') {
       const [px, py] = tileCenter(u.x, u.y);
       ghosts.push({ unit: { ...u }, px, py, dx: ev.dx || 0, dy: ev.dy || 0, t: 0 });
-      addFloater(u.x, u.y, u.side === 'foe' ? 'SHOVEFALL! +150' : 'OVERBOARD!', u.side === 'foe' ? '#8be9c8' : '#ff8a7a', true);
-      burst(u.x + (ev.dx || 0), u.y + (ev.dy || 0), '#a8d8f0', 20, 90);
+      const pts = scoreFor(150);
+      addFloater(u.x, u.y, u.side === 'foe' ? `SHOVEFALL! +${pts}` : 'OVERBOARD!', u.side === 'foe' ? '#8be9c8' : '#ff8a7a', true);
+      burst(u.x + (ev.dx || 0), u.y + (ev.dy || 0), '#a8d8f0', 26, 110);
+      addRing(u.x + (ev.dx || 0), u.y + (ev.dy || 0), '#a8d8f0', 48);
+      shake = Math.max(shake, 5);
       sfx.splash();
-      if (u.side === 'foe') { G.score += 150; G.falls++; G.kills++; logLine(`${displayName(u)} goes over the edge. The cliff does the killing.`); }
+      if (u.side === 'foe') { G.score += pts; G.falls++; G.kills++; logLine(`${displayName(u)} goes over the edge. The cliff does the killing.`); }
       else logLine(`${displayName(u)} is shoved overboard!`);
     } else if (ev.type === 'death' && !u.isLighthouse && !u.fell) {
       burst(u.x, u.y, u.side === 'foe' ? '#e88a6a' : '#ffd76a', 22, 150);
       sfx.die();
-      if (u.side === 'foe') { G.score += 100; G.kills++; logLine(`${displayName(u)} is down. +100`); }
+      if (u.side === 'foe') { const pts = scoreFor(100); G.score += pts; G.kills++; logLine(`${displayName(u)} is down. +${pts}`); }
       else logLine(`${displayName(u)} has fallen!`);
     }
   }
@@ -239,20 +299,36 @@ function afterHeroAction(hero) {
 }
 
 function heroAttack(hero, target) {
-  const events = applyHit(G, hero, target);
-  hero.acted = true;
+  const snap = snapshotPos();
   hero.face = target.x >= hero.x ? 1 : -1;
+  hero.lunge = { dx: Math.sign(target.x - hero.x), dy: Math.sign(target.y - hero.y), t: 1 };
+  const events = applyHit(G, hero, target, { bonus: boons().dmg, pushPower: heroPush() });
+  hero.acted = true;
   sfx.shove();
   shake = Math.max(shake, 3);
   processEvents(events);
+  animateFrom(snap);
   afterHeroAction(hero);
 }
 
 function heroMove(hero, tx, ty) {
   G.preMove = { id: hero.id, x: hero.x, y: hero.y };
+  // Walk the real path tile by tile instead of teleporting.
+  const path = pathTo(reachable(G, hero), hero, tx, ty);
+  const fromPx = hero.px;
+  const fromPy = hero.py;
   hero.x = tx;
   hero.y = ty;
   hero.moved = true;
+  if (path.length) {
+    hero.slide = {
+      fromPx, fromPy, t: 0, dur: Math.min(420, 110 * path.length),
+      waypoints: path.map(([x, y]) => tileCenter(x, y)),
+    };
+    hero.px = fromPx;
+    hero.py = fromPy;
+    G.inputLockUntil = Math.max(G.inputLockUntil, performance.now() + hero.slide.dur);
+  }
   sfx.move();
   refreshIntents(); // red tiles stay locked to foes, but previews update
 }
@@ -260,10 +336,12 @@ function heroMove(hero, tx, ty) {
 function undoMove() {
   const hero = selected();
   if (!hero || !G.preMove || G.preMove.id !== hero.id || hero.acted) { sfx.denied(); return; }
+  const snap = snapshotPos();
   hero.x = G.preMove.x;
   hero.y = G.preMove.y;
   hero.moved = false;
   G.preMove = null;
+  animateFrom(snap, { perTile: 120 });
   sfx.select();
 }
 
@@ -290,19 +368,28 @@ function abilityTiles(hero) {
   return tiles;
 }
 
+function abilityCooldown(hero) {
+  return Math.max(1, HERO_KINDS[hero.kind].abilityCd - boons().cd);
+}
+
 function useAbility(hero, tx = null, ty = null) {
   const def = HERO_KINDS[hero.kind];
   if (hero.cd > 0 || hero.acted) { sfx.denied(); return; }
   if (hero.kind === 'lancer') {
     const adjacent = foes().filter((f) => manhattan(hero.x, hero.y, f.x, f.y) === 1);
     if (!adjacent.length) { sfx.denied(); logLine('Sweep needs an adjacent foe.'); return; }
+    const snap = snapshotPos();
     hero.acted = true;
-    hero.cd = def.abilityCd;
+    hero.cd = abilityCooldown(hero);
     sfx.shove();
     shake = Math.max(shake, 5);
     for (const foe of adjacent) {
-      if (foe.hp > 0) processEvents(applyBlast(G, hero, foe, [foe.x - hero.x, foe.y - hero.y]));
+      if (foe.hp > 0) {
+        processEvents(applyBlast(G, hero, foe, [foe.x - hero.x, foe.y - hero.y],
+          { pushPower: heroPush(), dmgBonus: boons().dmg }));
+      }
     }
+    animateFrom(snap);
     logLine('Pike sweeps the deck clear!');
     afterHeroAction(hero);
     return;
@@ -323,31 +410,36 @@ function useAbility(hero, tx = null, ty = null) {
     const destX = hero.x + dx * stopDist;
     const destY = hero.y + dy * stopDist;
     if (!foe && (!terrainAt(G, destX, destY).walkable || unitAt(G, destX, destY))) { sfx.denied(); return; }
+    const snap = snapshotPos();
     hero.x = destX;
     hero.y = destY;
     hero.moved = true;
     hero.acted = true;
-    hero.cd = def.abilityCd;
+    hero.cd = abilityCooldown(hero);
     hero.face = dx || hero.face;
     sfx.shove();
     shake = Math.max(shake, 5);
     if (foe) {
-      processEvents(applyHit(G, hero, foe, { bonus: -1, pushPower: 2, dir: [dx, dy] }));
-      logLine('Bull Rush! Shoved two tiles.');
+      const push = 2 + boons().push;
+      processEvents(applyHit(G, hero, foe, { bonus: -1 + boons().dmg, pushPower: push, dir: [dx, dy] }));
+      logLine(`Bull Rush! Shoved ${push} tiles.`);
     } else {
       logLine('Bram charges across the island.');
     }
+    animateFrom(snap, { perTile: 150 });
     G.mode = 'move';
     afterHeroAction(hero);
     return;
   }
   if (hero.kind === 'mortar') {
+    const snap = snapshotPos();
     hero.acted = true;
-    hero.cd = def.abilityCd;
+    hero.cd = abilityCooldown(hero);
     sfx.boom();
     shake = Math.max(shake, 8);
     burst(tx, ty, '#ffb35c', 30, 190);
     burst(tx, ty, '#8a8f9a', 18, 110);
+    addRing(tx, ty, '#ffb35c', 86);
     const caught = foes()
       .filter((f) => Math.abs(f.x - tx) <= 1 && Math.abs(f.y - ty) <= 1)
       .sort((a, b) => manhattan(b.x, b.y, tx, ty) - manhattan(a.x, a.y, tx, ty));
@@ -356,12 +448,61 @@ function useAbility(hero, tx = null, ty = null) {
       let dir = [Math.sign(foe.x - tx), Math.sign(foe.y - ty)];
       if (dir[0] === 0 && dir[1] === 0) dir = [Math.sign(foe.x - hero.x) || 1, 0];
       if (Math.abs(dir[0]) && Math.abs(dir[1])) dir = Math.abs(foe.x - tx) >= Math.abs(foe.y - ty) ? [dir[0], 0] : [0, dir[1]];
-      processEvents(applyBlast(G, hero, foe, dir));
+      processEvents(applyBlast(G, hero, foe, dir, { pushPower: heroPush(), dmgBonus: boons().dmg }));
     }
+    animateFrom(snap);
     logLine(caught.length ? `Big Shell catches ${caught.length} foe(s)!` : 'Big Shell thuds into empty grass.');
     G.mode = 'move';
     afterHeroAction(hero);
   }
+}
+
+// ---- boon draft (1 of 3) ---------------------------------------------------
+// Offered after clearing islands 1–4 and every 3 endless waves. `next` says
+// what happens after the pick: sail to the next island, or resume endless.
+
+function offerBoons(next) {
+  const pool = [...BOONS];
+  const choices = [];
+  while (choices.length < 3 && pool.length) {
+    choices.push(pool.splice(Math.floor(Math.random() * pool.length), 1)[0]);
+  }
+  G.boonChoices = choices;
+  G.boonNext = next;
+  G.phase = 'boon';
+  sfx.bell();
+}
+
+function pickBoon(index) {
+  if (!G || G.phase !== 'boon' || !G.boonChoices || !G.boonChoices[index]) return;
+  const boon = G.boonChoices[index];
+  const b = boons();
+  b[boon.id]++;
+  b.taken.push(boon.id);
+  const next = G.boonNext;
+  G.boonChoices = null;
+  G.boonNext = null;
+  sfx.bell();
+  if (next && next.kind === 'island') {
+    // Mend heals through the carry: full HP into the next island.
+    const carry = { ...next.carry };
+    if (boon.id === 'mend') {
+      for (const kind of Object.keys(HERO_KINDS)) carry[kind] = HERO_KINDS[kind].hp + b.mend;
+    }
+    startMap(next.mapIdx, { carry, score: next.score, boonState: b });
+    logLine(`Boon chosen: ${boon.name}. ${boon.text}`);
+    return;
+  }
+  // Endless: apply in place and hand the turn back.
+  G.moveBonus = b.move;
+  if (boon.id === 'mend') {
+    for (const hero of heroes()) { hero.maxHp++; hero.hp = hero.maxHp; }
+  }
+  if (boon.id === 'lamp') { G.lighthouse.maxHp += 2; G.lighthouse.hp += 2; }
+  G.phase = 'player';
+  logLine(`Boon chosen: ${boon.name}. ${boon.text}`);
+  selectHero(heroes().find((h) => !h.acted) || heroes()[0]);
+  showBanner(`TURN ${G.turn}`, 'The boon is yours. Shove something off a cliff.');
 }
 
 async function endTurn() {
@@ -387,12 +528,16 @@ async function endTurn() {
     const target = victim && victim.side === 'hero' ? victim
       : isLighthouseTile(G, tx, ty) ? G.lighthouse : null;
     if (target) {
+      const snap = snapshotPos();
       sfx.shove();
       shake = Math.max(shake, 4);
       processEvents(applyHit(G, foe, target));
+      animateFrom(snap);
     } else if (victim && victim.side === 'foe') {
+      const snap = snapshotPos();
       sfx.shove();
       processEvents(applyHit(G, foe, victim));
+      animateFrom(snap);
       logLine('Friendly fire! Foes shove each other too.');
     } else {
       addFloater(tx, ty, 'MISS', '#a8d8f0');
@@ -412,9 +557,11 @@ async function endTurn() {
     if (foe.intent && foe.intent.kind === 'advance') {
       const [dx, dy] = advanceDestination(G, foe);
       if (dx !== foe.x || dy !== foe.y) {
+        const snap = snapshotPos();
         foe.face = dx >= foe.x ? 1 : -1;
         foe.x = dx;
         foe.y = dy;
+        animateFrom(snap, { perTile: 150 });
         sfx.move();
         await sleep(330);
       }
@@ -438,6 +585,11 @@ async function endTurn() {
   refreshIntents();
   G.phase = 'player';
   if (checkOutcome()) return;
+  // Endless pays a boon draft every 3 waves survived.
+  if (G.endless && G.turn > 1 && (G.turn - 1) % 3 === 0) {
+    offerBoons({ kind: 'endless' });
+    return;
+  }
   selectHero(heroes()[0]);
   showBanner(`TURN ${G.turn}`, G.pendingSpawns.length ? 'Yellow tiles: reinforcements land tonight.' : 'Shove something off a cliff.');
   sfx.bell();
@@ -452,7 +604,7 @@ function boardTileAt(mx, my) {
 }
 
 function clickTile(tx, ty) {
-  if (!G || screen !== 'play' || G.phase !== 'player') return;
+  if (!G || screen !== 'play' || G.phase !== 'player' || inputLocked()) return;
   cursor = { x: tx, y: ty };
   const clicked = unitAt(G, tx, ty);
   const hero = selected();
@@ -500,15 +652,18 @@ function pressButton(id) {
   if (id === 'endless') { sfx.bell(); startMap(4, { endless: true }); return; }
   if (id === 'title') { screen = 'title'; runToken++; return; }
   if (!G) return;
+  if (id.startsWith('boon-')) { pickBoon(Number(id.slice(5))); return; }
+  if (inputLocked() && ['end-turn', 'undo', 'wait', 'ability'].includes(id)) return;
   if (id === 'end-turn') endTurn();
   else if (id === 'undo') undoMove();
   else if (id === 'wait') { const h = selected(); if (h && !h.acted) heroWait(h); }
   else if (id === 'ability') { const h = selected(); if (h) useAbility(h); }
-  else if (id === 'restart') startMap(G.mapIdx, { endless: G.endless });
-  else if (id === 'next-map') {
+  else if (id === 'restart') {
+    startMap(G.mapIdx, { endless: G.endless, score: G.scoreAtStart, boonState: G.boons });
+  } else if (id === 'next-map') {
     const carry = {};
     for (const h of heroes()) carry[h.kind] = h.hp;
-    startMap(Math.min(4, G.mapIdx + 1), { carry, score: G.score });
+    offerBoons({ kind: 'island', mapIdx: Math.min(4, G.mapIdx + 1), carry, score: G.score });
   } else if (id.startsWith('hero-')) {
     const hero = heroes()[Number(id.slice(5))];
     if (hero && !hero.acted && G.phase === 'player') { selectHero(hero); sfx.select(); }
@@ -519,6 +674,7 @@ canvas.addEventListener('mousemove', (event) => {
   const rect = canvas.getBoundingClientRect();
   const mx = (event.clientX - rect.left) * (VIEW_W / rect.width);
   const my = (event.clientY - rect.top) * (VIEW_H / rect.height);
+  mousePos = { x: mx, y: my };
   hover = boardTileAt(mx, my);
   if (hover) cursor = { ...hover };
 });
@@ -545,6 +701,11 @@ window.addEventListener('keydown', (event) => {
     return;
   }
   if (!G) return;
+  if (G.phase === 'boon') {
+    if (['1', '2', '3'].includes(k)) pickBoon(Number(k) - 1);
+    return;
+  }
+  if (inputLocked() && [' ', 'e', 'q', 'u', 'f', 'enter'].includes(k)) return;
   if (k === 'tab') {
     event.preventDefault();
     const ready = heroes().filter((h) => !h.acted);
@@ -564,7 +725,7 @@ window.addEventListener('keydown', (event) => {
     if (h && G.phase === 'player') useAbility(h);
   } else if (k === 'u') undoMove();
   else if (k === 'f') { const h = selected(); if (h && !h.acted) heroWait(h); }
-  else if (k === 'r') startMap(G.mapIdx, { endless: G.endless });
+  else if (k === 'r') startMap(G.mapIdx, { endless: G.endless, score: G.scoreAtStart, boonState: G.boons });
   else if (k === 'escape') {
     G.mode = 'move';
     G.inspectedId = null;
@@ -651,7 +812,7 @@ function currentPreview() {
   if (!hero || hero.acted || G.phase !== 'player' || G.mode !== 'move' || !hover) return null;
   const target = unitAt(G, hover.x, hover.y);
   if (!target || target.side !== 'foe' || !canAttack(G, hero, hover.x, hover.y)) return null;
-  return { hero, target, ...previewHit(G, hero, target) };
+  return { hero, target, ...previewHit(G, hero, target, boons().dmg, heroPush()) };
 }
 
 function drawBoard(t) {
@@ -919,12 +1080,36 @@ function drawPanel() {
   text(`Lighthouse ${Math.max(0, G.lighthouse.hp)}/${G.lighthouse.maxHp}`, pad, y, 18, '#ffd76a', 'left', true);
   text(G.endless ? `Foes on island: ${foes().length}` : `Foes to clear: ${foesLeft}`,
     x + w - 22, y, 16, '#ff9a7a', 'right', true);
-  y += 12;
+  y += 10;
+  // boons earned so far, as chips (stacks shown as ×n)
+  if (boons().taken.length) {
+    let chipX = pad - 8;
+    text('BOONS', chipX, y + 14, 11, '#8fa5cc', 'left', true);
+    chipX += 46;
+    for (const boon of BOONS) {
+      const n = boons()[boon.id];
+      if (!n) continue;
+      const label = n > 1 ? `${boon.tag} ×${n}` : boon.tag;
+      ctx.font = 'bold 11.5px "Trebuchet MS", sans-serif';
+      const cw = ctx.measureText(label).width + 16;
+      ctx.fillStyle = 'rgba(125,79,168,0.5)';
+      rr(chipX, y, cw, 20, 9);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(200,170,255,0.55)';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      text(label, chipX + cw / 2, y + 14.5, 11.5, '#eadcff', 'center', true);
+      chipX += cw + 6;
+    }
+    y += 26;
+  } else {
+    y += 2;
+  }
 
   // hero cards
   heroes().forEach((hero, i) => {
     const def = HERO_KINDS[hero.kind];
-    const cy = y + i * 64;
+    const cy = y + i * 60;
     const isSel = G.selectedId === hero.id;
     ctx.fillStyle = isSel ? 'rgba(255,215,106,0.16)' : 'rgba(255,255,255,0.05)';
     rr(pad - 8, cy, w - 28, 58, 12);
@@ -939,18 +1124,18 @@ function drawPanel() {
     drawUnit(ctx, { ...hero, flash: 0, stun: 0 }, pad + 38, cy + 34, performance.now());
     ctx.restore();
     text(def.name, pad + 80, cy + 24, 17, '#fff', 'left', true);
-    text(def.rangeText, pad + 80, cy + 44, 13, '#a9bde0');
+    text(def.rangeText.replace('shove 1', `shove ${heroPush()}`), pad + 80, cy + 44, 13, '#a9bde0');
     drawHpPips(ctx, pad + 308, cy + 14, hero.hp, hero.maxHp, '#7ee787');
     const status = hero.acted ? 'DONE ✓' : hero.moved ? 'MOVED · strike!' : 'READY';
     text(status, x + w - 34, cy + 24, 14, hero.acted ? '#8fa5cc' : '#8be9c8', 'right', true);
     text(hero.cd > 0 ? `${def.ability} in ${hero.cd}` : `${def.ability} ready (Q)`,
       x + w - 34, cy + 44, 13, hero.cd > 0 ? '#8fa5cc' : '#ffd76a', 'right');
   });
-  y += 3 * 64 + 8;
+  y += 3 * 60 + 8;
 
   // detail / preview box
   ctx.fillStyle = 'rgba(0,0,0,0.28)';
-  rr(pad - 8, y, w - 28, 88, 12);
+  rr(pad - 8, y, w - 28, 76, 12);
   ctx.fill();
   const preview = currentPreview();
   const inspected = G.inspectedId === 'lighthouse' ? G.lighthouse
@@ -964,12 +1149,12 @@ function drawPanel() {
         ? [`${p.dmg} damage, then shoved off the island.`, 'SHOVEFALL! +150. The cliff does the killing.']
         : p.crash
           ? [`${p.dmg} damage + 1 crash into what's behind it.`, 'Crashed foes are STUNNED: their red tile cancels.']
-          : [`${p.dmg} damage and shoved 1 tile.`, 'Check its red tile moves somewhere harmless.'];
-    lines.forEach((line, i) => text(line, pad + 6, y + 50 + i * 20, 15, '#eef3ff'));
+          : [`${p.dmg} damage and shoved ${heroPush()} tile${heroPush() > 1 ? 's' : ''}.`, 'Check its red tile moves somewhere harmless.'];
+    lines.forEach((line, i) => text(line, pad + 6, y + 48 + i * 19, 15, '#eef3ff'));
   } else if (inspected && inspected.isLighthouse) {
     text('The Lighthouse', pad + 6, y + 28, 17, '#ffd76a', 'left', true);
     text(`HP ${Math.max(0, inspected.hp)}/${inspected.maxHp}. If the light goes out, the island falls.`, pad + 6, y + 50, 15);
-    text('Foes that can reach it will strike it. Shove them away.', pad + 6, y + 70, 15, '#a9bde0');
+    text('Foes that can reach it will strike it. Shove them away.', pad + 6, y + 67, 15, '#a9bde0');
   } else if (inspected) {
     const def = FOE_KINDS[inspected.kind];
     text(`${def.name} · HP ${inspected.hp}/${inspected.maxHp}`, pad + 6, y + 28, 17, '#ff9a7a', 'left', true);
@@ -980,7 +1165,7 @@ function drawPanel() {
       : intent && intent.kind === 'stunned'
         ? '✦ Stunned — it skips its strike.'
         : 'MOVE: advances toward the light when you end the turn.',
-    pad + 6, y + 70, 15, '#ffd9d2');
+    pad + 6, y + 67, 15, '#ffd9d2');
   } else if (selected()) {
     const hero = selected();
     const def = HERO_KINDS[hero.kind];
@@ -988,12 +1173,12 @@ function drawPanel() {
       pad + 6, y + 28, 17, '#ffd76a', 'left', true);
     text(G.mode === 'ability' ? def.abilityText : def.blurb, pad + 6, y + 50, 15);
     text(hero.moved ? 'Now strike a ringed foe, use Q, or wait (F).'
-      : 'Click a blue tile to move, a ringed foe to shove it.', pad + 6, y + 70, 15, '#a9bde0');
+      : 'Click a blue tile to move, a ringed foe to shove it.', pad + 6, y + 67, 15, '#a9bde0');
   } else {
     text(G.phase === 'enemy' ? 'Foes are striking…' : 'All heroes done.', pad + 6, y + 28, 17, '#ffd76a', 'left', true);
     text('End the turn when the red tiles look survivable.', pad + 6, y + 50, 15);
   }
-  y += 98;
+  y += 86;
 
   const hero = selected();
   const bw = (w - 28 - 16) / 3;
@@ -1030,7 +1215,7 @@ function drawTitle() {
   text('Every attack shoves. The cliff does the killing.', pad, y, 18, '#eef3ff', 'left', true);
   y += 32;
   const how = [
-    '●  Three heroes guard the lighthouse for 5 islands.',
+    '●  Three heroes, 5 islands — draft a boon after each.',
     '🔴  Foes paint red tiles: that is where they strike.',
     '●  Every hit shoves 1 tile. Walls crash (+1, stun).',
     '●  Sea and cliff edges kill outright. Aim for them.',
@@ -1078,7 +1263,7 @@ function drawResult() {
   lines.forEach((line, i) => text(line, VIEW_W / 2, y + 152 + i * 28, 17, '#eef3ff', 'center'));
   let by = y + 248;
   if (won && G.mapIdx < 4) {
-    button('next-map', x + 60, by, w - 120, 50, `▶ Next island: ${MAPS[G.mapIdx + 1].name} (heroes heal +2)`,
+    button('next-map', x + 60, by, w - 120, 50, `▶ Choose a boon, then sail to ${MAPS[G.mapIdx + 1].name}`,
       { fill: '#c74b3f', size: 17 });
     by += 60;
   } else if (won && G.mapIdx === 4 && !G.endless) {
@@ -1089,6 +1274,47 @@ function drawResult() {
   button('restart', x + 60, by, (w - 132) / 2, 46, '↻ Replay island', { size: 16 });
   button('title', x + 72 + (w - 132) / 2, by, (w - 132) / 2, 46, 'Islands', { size: 16 });
 }
+
+function drawBoonDraft() {
+  ctx.fillStyle = 'rgba(8,12,26,0.72)';
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  const next = G.boonNext;
+  text('✦ CHOOSE A BOON ✦', VIEW_W / 2, 128, 36, '#ffd76a', 'center', true);
+  text(next && next.kind === 'island'
+    ? `The light holds. Take one blessing to ${MAPS[next.mapIdx].name} — it lasts the whole campaign.`
+    : 'Three waves survived. Take one blessing — it lasts the whole night.',
+  VIEW_W / 2, 160, 16.5, '#c9d6f2', 'center');
+  const cardW = 320;
+  const cardH = 300;
+  const gap = 28;
+  const startX = (VIEW_W - (cardW * 3 + gap * 2)) / 2;
+  const y = 196;
+  G.boonChoices.forEach((boon, i) => {
+    const x = startX + i * (cardW + gap);
+    const owned = boons()[boon.id];
+    const hovered = mousePos.x >= x && mousePos.x <= x + cardW && mousePos.y >= y && mousePos.y <= y + cardH;
+    card(x, y, cardW, cardH, hovered ? 'rgba(52,38,86,0.98)' : 'rgba(22,30,56,0.97)');
+    ctx.strokeStyle = hovered ? '#ffd76a' : 'rgba(200,170,255,0.5)';
+    ctx.lineWidth = hovered ? 3 : 1.8;
+    rr(x, y, cardW, cardH, 14);
+    ctx.stroke();
+    text(boon.icon, x + cardW / 2, y + 86, 56, '#fff', 'center');
+    text(boon.name, x + cardW / 2, y + 132, 24, '#ffd76a', 'center', true);
+    if (owned) text(`owned ×${owned} — stacks`, x + cardW / 2, y + 156, 13.5, '#c8aaff', 'center', true);
+    // wrap the effect text by hand into two centred lines
+    const words = boon.text.split(' ');
+    const lines = [''];
+    for (const word of words) {
+      if ((lines[lines.length - 1] + ' ' + word).trim().length > 30) lines.push(word);
+      else lines[lines.length - 1] = (lines[lines.length - 1] + ' ' + word).trim();
+    }
+    lines.forEach((line, li) => text(line, x + cardW / 2, y + 190 + li * 24, 16.5, '#eef3ff', 'center'));
+    text(boon.flavor, x + cardW / 2, y + cardH - 44, 13.5, '#8fa5cc', 'center');
+    buttons.push({ id: `boon-${i}`, x, y, w: cardW, h: cardH, disabled: false });
+    text(`press ${i + 1}`, x + cardW / 2, y + cardH - 14, 12.5, '#8fa5cc', 'center');
+  });
+}
+
 
 function drawBanner(t) {
   if (!banner || t > banner.until) return;
@@ -1130,6 +1356,17 @@ function draw(t) {
     drawUnit(ctx, { ...ghost.unit, flash: 0, stun: 0 }, ghost.px, ghost.py, t);
     ctx.restore();
   }
+  for (const r of rings) {
+    const p = r.t / 0.45;
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, 0.75 * (1 - p));
+    ctx.strokeStyle = r.color;
+    ctx.lineWidth = 4 * (1 - p) + 1;
+    ctx.beginPath();
+    ctx.ellipse(r.px, r.py + 16, r.maxR * p, r.maxR * 0.42 * p, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
   for (const p of particles) {
     ctx.globalAlpha = Math.max(0, 1 - p.t / p.life);
     ctx.fillStyle = p.color;
@@ -1153,6 +1390,7 @@ function draw(t) {
   text('Mouse: select · move · strike    Keys: Tab/1-3 hero · Arrows+Enter act · Q ability · U undo · F wait · Space end turn · R restart · M mute',
     VIEW_W / 2, VIEW_H - 22, 14.5, '#8fa5cc', 'center');
   if (screen === 'play' && G.phase === 'over') drawResult();
+  if (screen === 'play' && G.phase === 'boon' && G.boonChoices) drawBoonDraft();
 }
 
 let lastT = performance.now();
@@ -1162,15 +1400,39 @@ function frame(t) {
   if (G) {
     for (const unit of G.units) {
       const [tx, ty] = tileCenter(unit.x, unit.y);
-      const k = Math.min(1, dt * 11);
-      unit.px += (tx - unit.px) * k;
-      unit.py += (ty - unit.py) * k;
+      if (unit.slide) {
+        const s = unit.slide;
+        s.t += (dt * 1000) / s.dur;
+        const p = Math.min(1, s.t);
+        const ease = 1 - Math.pow(1 - p, 3); // easeOutCubic: fast launch, soft landing
+        if (s.waypoints && s.waypoints.length) {
+          const pts = [[s.fromPx, s.fromPy], ...s.waypoints];
+          const seg = Math.min(pts.length - 2, Math.floor(ease * (pts.length - 1)));
+          const local = ease * (pts.length - 1) - seg;
+          unit.px = pts[seg][0] + (pts[seg + 1][0] - pts[seg][0]) * local;
+          unit.py = pts[seg][1] + (pts[seg + 1][1] - pts[seg][1]) * local;
+        } else {
+          unit.px = s.fromPx + (tx - s.fromPx) * ease;
+          unit.py = s.fromPy + (ty - s.fromPy) * ease;
+        }
+        if (p >= 1) {
+          unit.px = tx;
+          unit.py = ty;
+          unit.slide = null;
+          burst(unit.x, unit.y, 'rgba(216,189,141,0.9)', 5, 55); // landing dust
+        }
+      } else {
+        const k = Math.min(1, dt * 11);
+        unit.px += (tx - unit.px) * k;
+        unit.py += (ty - unit.py) * k;
+      }
       if (unit.flash > 0) unit.flash = Math.max(0, unit.flash - dt * 3.2);
       if (unit.spawnT > 0) unit.spawnT = Math.max(0, unit.spawnT - dt * 2.2);
       if (unit.lunge && unit.lunge.t > 0) unit.lunge.t = Math.max(0, unit.lunge.t - dt * 3);
     }
     if (G.lighthouse.flash > 0) G.lighthouse.flash = Math.max(0, G.lighthouse.flash - dt * 3);
   }
+  rings = rings.filter((r) => (r.t += dt) < 0.45);
   particles = particles.filter((p) => (p.t += dt) < p.life);
   for (const p of particles) { p.px += p.vx * dt; p.py += p.vy * dt; p.vy += 260 * dt; }
   floaters = floaters.filter((f) => (f.t += dt) < 1.15);

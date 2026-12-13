@@ -170,5 +170,45 @@ export const MAPS = [
   },
 ];
 
+// Between-island boons: pick 1 of 3 after each island (and every 3 endless
+// waves). They stack and last the whole campaign run.
+export const BOONS = [
+  {
+    id: 'push', icon: '💪', name: 'Heavy Hands', tag: 'PUSH+1',
+    text: 'Every hero attack shoves +1 tile farther.',
+    flavor: 'The cliff gets closer for everyone else.',
+  },
+  {
+    id: 'mend', icon: '❤️', name: 'Second Wind', tag: 'HEAL+HP',
+    text: 'Heroes heal to full and gain +1 max HP.',
+    flavor: 'Hot soup. Dry socks. Back to work.',
+  },
+  {
+    id: 'cd', icon: '⏱️', name: 'Quick Hands', tag: 'CD−1',
+    text: 'Hero abilities recharge 1 turn faster.',
+    flavor: 'Bull Rush, Sweep and Big Shell, sooner.',
+  },
+  {
+    id: 'lamp', icon: '🏮', name: 'Reinforced Lamp', tag: 'LAMP+2',
+    text: 'The lighthouse gains +2 max HP (and heals 2).',
+    flavor: 'Thicker glass. Brighter defiance.',
+  },
+  {
+    id: 'bounty', icon: '🪙', name: 'Bounty Hunter', tag: 'SCORE+50%',
+    text: 'Kill and shovefall score +50%.',
+    flavor: 'The harbor pays by the splash.',
+  },
+  {
+    id: 'move', icon: '🥾', name: 'Long Stride', tag: 'MOVE+1',
+    text: 'Heroes move +1 tile each turn.',
+    flavor: 'Better boots for wet grass.',
+  },
+  {
+    id: 'dmg', icon: '⚔️', name: 'Sharp Edges', tag: 'DMG+1',
+    text: 'Hero attacks and abilities deal +1 damage.',
+    flavor: 'Shoving, but pointier.',
+  },
+];
+
 export const LIGHTHOUSE_HP = 5;
 export const DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1]];

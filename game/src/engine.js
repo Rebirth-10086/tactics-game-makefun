@@ -180,32 +180,37 @@ export function applyHit(G, attacker, target, { bonus = 0, pushPower = 1, dir = 
 }
 
 // Shove without a preceding attack (Sweep, Big Shell): 1 damage + push.
-export function applyBlast(G, source, target, dir) {
+// Campaign boons can raise both the damage and the push distance.
+export function applyBlast(G, source, target, dir, { pushPower = 1, dmgBonus = 0 } = {}) {
   const events = [];
-  target.hp -= 1;
+  const dmg = 1 + dmgBonus;
+  target.hp -= dmg;
   target.flash = 1;
-  events.push({ type: 'damage', unit: target, amount: 1, by: source });
+  events.push({ type: 'damage', unit: target, amount: dmg, by: source });
   if (target.hp <= 0) {
     events.push({ type: 'death', unit: target, by: source });
     return events;
   }
-  const plan = planPush(G, target, dir[0], dir[1]);
-  for (const faller of plan.falls) {
-    faller.hp = 0;
-    faller.fell = true;
-    events.push({ type: 'fall', unit: faller, by: source, dx: dir[0], dy: dir[1] });
-  }
-  for (const m of plan.moves) {
-    m.unit.x = m.toX;
-    m.unit.y = m.toY;
-    events.push({ type: 'shove', unit: m.unit, dx: dir[0], dy: dir[1] });
-  }
-  for (const crasher of plan.crashes) {
-    crasher.hp -= 1;
-    crasher.flash = 1;
-    if (crasher.side === 'foe' && crasher.hp > 0) crasher.stun = Math.max(crasher.stun, 1);
-    events.push({ type: 'crash', unit: crasher, amount: 1, by: source });
-    if (crasher.hp <= 0) events.push({ type: 'death', unit: crasher, by: source });
+  for (let step = 0; step < pushPower && target.hp > 0; step++) {
+    const plan = planPush(G, target, dir[0], dir[1]);
+    for (const faller of plan.falls) {
+      faller.hp = 0;
+      faller.fell = true;
+      events.push({ type: 'fall', unit: faller, by: source, dx: dir[0], dy: dir[1] });
+    }
+    for (const m of plan.moves) {
+      m.unit.x = m.toX;
+      m.unit.y = m.toY;
+      events.push({ type: 'shove', unit: m.unit, dx: dir[0], dy: dir[1] });
+    }
+    for (const crasher of plan.crashes) {
+      crasher.hp -= 1;
+      crasher.flash = 1;
+      if (crasher.side === 'foe' && crasher.hp > 0) crasher.stun = Math.max(crasher.stun, 1);
+      events.push({ type: 'crash', unit: crasher, amount: 1, by: source });
+      if (crasher.hp <= 0) events.push({ type: 'death', unit: crasher, by: source });
+    }
+    if (!plan.advanced) break;
   }
   return events;
 }
@@ -215,7 +220,8 @@ export function reachable(G, unit) {
   const dist = new Map([[key(unit.x, unit.y), 0]]);
   const parent = new Map();
   const queue = [[unit.x, unit.y]];
-  const budget = kindOf(unit).move;
+  // Long Stride boon: heroes walk one tile farther per stack.
+  const budget = kindOf(unit).move + (unit.side === 'hero' ? (G.moveBonus || 0) : 0);
   while (queue.length) {
     const [x, y] = queue.shift();
     const d = dist.get(key(x, y));
